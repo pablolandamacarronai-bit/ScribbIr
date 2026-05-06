@@ -213,12 +213,16 @@ const DrawingCanvas = ({ T, strokes, dispatch, tool, color, thickness, highlight
     const svg  = svgRef.current;
     const rect = svg.getBoundingClientRect();
     const src  = e.touches ? e.touches[0] : e;
-    const scaleX = svg.viewBox.baseVal.width  / rect.width  || 1;
-    const scaleY = svg.viewBox.baseVal.height / rect.height || 1;
+    const vbW = svg.viewBox.baseVal.width  || 1200;
+    const vbH = svg.viewBox.baseVal.height || 1200;
+    /* Invert preserveAspectRatio="xMidYMid meet" transform to get true viewBox coords */
+    const scale   = Math.min(rect.width / vbW, rect.height / vbH);
+    const offsetX = (rect.width  - vbW * scale) / 2;
+    const offsetY = (rect.height - vbH * scale) / 2;
     const pressure = src.force || src.pressure || 0.5;
     return {
-      x: (src.clientX - rect.left) * scaleX,
-      y: (src.clientY - rect.top)  * scaleY,
+      x: (src.clientX - rect.left - offsetX) / scale,
+      y: (src.clientY - rect.top  - offsetY) / scale,
       pressure,
       t: performance.now(),
     };
@@ -266,21 +270,43 @@ const DrawingCanvas = ({ T, strokes, dispatch, tool, color, thickness, highlight
   const erase = useCallback((e) => {
     if (!drawing || tool !== 'eraser') return;
     const pos = getPos(e);
-    const R   = 20;
-    const next = strokes.filter(s =>
-      !s.points.some(p => Math.hypot(p.x - pos.x, p.y - pos.y) < R)
-    );
-    if (next.length !== strokes.length) dispatch({ type: 'COMMIT', strokes: next });
+    eraserPos.current = pos;
+    const R = 24;
+    let changed = false;
+    const next = [];
+
+    for (const s of strokes) {
+      const hitIdx = s.points.reduce((acc, p, i) => {
+        if (Math.hypot(p.x - pos.x, p.y - pos.y) < R) acc.push(i);
+        return acc;
+      }, []);
+
+      if (hitIdx.length === 0) { next.push(s); continue; }
+      changed = true;
+      /* Split stroke into segments that skip the erased points */
+      let start = 0;
+      for (const idx of hitIdx) {
+        if (idx - start >= 2) {
+          next.push({ ...s, id: Math.random().toString(36).slice(2), points: s.points.slice(start, idx) });
+        }
+        start = idx + 1;
+      }
+      if (s.points.length - start >= 2) {
+        next.push({ ...s, id: Math.random().toString(36).slice(2), points: s.points.slice(start) });
+      }
+    }
+
+    if (changed) dispatch({ type: 'COMMIT', strokes: next });
   }, [drawing, tool, strokes, getPos, dispatch]);
 
   /* paper lines */
   const PaperLines = () => (
     <g>
-      {Array.from({ length: 44 }).map((_, i) => (
-        <line key={i} x1="72" y1={64 + i * 32} x2="1200" y2={64 + i * 32}
+      {Array.from({ length: 50 }).map((_, i) => (
+        <line key={i} x1="0" y1={i * 32} x2="1200" y2={i * 32}
           stroke={T.lineColor} strokeWidth="0.7"/>
       ))}
-      <line x1="72" y1="0" x2="72" y2="1500" stroke={T.marginLine} strokeWidth="1.4"/>
+      <line x1="72" y1="0" x2="72" y2="1600" stroke={T.marginLine} strokeWidth="1.4"/>
     </g>
   );
   const PaperGrid = () => (
@@ -907,7 +933,10 @@ const NotebookScreen = ({ T, notebook, notes, onNavigate, onNewNote, onDeleteNot
 /* ══════════════════════════════════════════════════════════
    SCREEN: EDITOR
 ══════════════════════════════════════════════════════════ */
-const EditorScreen = ({ T, notebook, note, notes, onNavigate, onSaveStrokes, onSaveOcr }) => {
+const PALETTE = ['#1E1B16','#FFFFFF','#E53935','#1565C0','#2E7D32','#F9A825','#E65100','#7B1FA2','#AD1457','#4E342E','#78909C','#263238'];
+const MIN_ZOOM = 0.5, MAX_ZOOM = 3, ZOOM_STEP = 0.25;
+
+const EditorScreen = ({ T, notebook, note, notes, onNavigate, onSaveStrokes, onSaveOcr, onRenameNote, onNewNote, isPortrait }) => {
   const COLORS_INK = T.isDark
     ? ['#E8E0FF','#FF6B9D','#4ECDC4','#FFE66D','#FF6B35','#A8E6CF']
     : ['#1E1B16','#8B0000','#1B3A6B','#1E4D2B','#4A0072','#7A4100'];
@@ -917,10 +946,13 @@ const EditorScreen = ({ T, notebook, note, notes, onNavigate, onSaveStrokes, onS
   const [thickness,       setThickness]     = useState(2);
   const [highlighter,     setHighlighter]   = useState(HIGHLIGHTERS[0]);
   const [paperStyle,      setPaperStyle]    = useState('ruled');
-  const [showSidebar,     setShowSidebar]   = useState(true);
+  const [showSidebar,     setShowSidebar]   = useState(!isPortrait);
   const [showColorPicker, setShowColors]    = useState(false);
   const [showOCR,         setShowOCR]       = useState(false);
   const [showExport,      setShowExport]    = useState(false);
+  const [zoom,            setZoom]          = useState(1);
+  const [renamingTitle,   setRenamingTitle] = useState(false);
+  const canvasWrapRef = useRef(null);
 
   const [strokeState, dispatch] = useReducer(strokesReducer, {
     history: [note.strokes || []],
@@ -938,8 +970,35 @@ const EditorScreen = ({ T, notebook, note, notes, onNavigate, onSaveStrokes, onS
     return () => clearInterval(id);
   }, [note.id, strokes, onSaveStrokes]);
 
+  /* Keyboard shortcuts: Ctrl+/- zoom, Cmd+Z undo/redo */
+  useEffect(() => {
+    const handler = (e) => {
+      if ((e.metaKey || e.ctrlKey) && (e.key === '=' || e.key === '+')) {
+        e.preventDefault();
+        setZoom(z => Math.min(MAX_ZOOM, +(z + ZOOM_STEP).toFixed(2)));
+      }
+      if ((e.metaKey || e.ctrlKey) && e.key === '-') {
+        e.preventDefault();
+        setZoom(z => Math.max(MIN_ZOOM, +(z - ZOOM_STEP).toFixed(2)));
+      }
+      if ((e.metaKey || e.ctrlKey) && e.key === 'z' && !e.shiftKey) {
+        e.preventDefault();
+        dispatch({ type: 'UNDO' });
+      }
+      if ((e.metaKey || e.ctrlKey) && (e.key === 'Z' || (e.key === 'z' && e.shiftKey))) {
+        e.preventDefault();
+        dispatch({ type: 'REDO' });
+      }
+    };
+    window.addEventListener('keydown', handler);
+    return () => window.removeEventListener('keydown', handler);
+  }, []);
+
   const { svgRef, current, startDraw, onMove, endDraw, erase, PaperLines, PaperGrid, PaperDots } =
     DrawingCanvas({ T, strokes, dispatch, tool, color, thickness, highlighter });
+
+  /* Auto-collapse sidebar on portrait */
+  useEffect(() => { setShowSidebar(!isPortrait); }, [isPortrait]);
 
   const currColor = tool === 'marker' ? highlighter + '80' : color;
   const currThick = tool === 'marker' ? 18 : thickness;
@@ -988,7 +1047,7 @@ const EditorScreen = ({ T, notebook, note, notes, onNavigate, onSaveStrokes, onS
 
         {/* Highlighters */}
         {HIGHLIGHTERS.map(hc => (
-          <button key={hc} title="Marcador" onClick={() => { setTool('marker'); setHighlighter(hc); }}
+          <button key={hc} title="Marcador" onClick={() => { setTool('marker'); setHighlighter(hc); setShowColors(false); }}
             style={{ width: 24, height: 24, borderRadius: 5, cursor: 'pointer', flexShrink: 0,
               border: `2px solid ${tool === 'marker' && highlighter === hc ? T.accent : 'transparent'}`,
               background: hc, opacity: T.isDark ? 0.8 : 0.9,
@@ -996,24 +1055,43 @@ const EditorScreen = ({ T, notebook, note, notes, onNavigate, onSaveStrokes, onS
         ))}
         <div style={{ width: 1, height: 22, background: T.border, margin: '0 3px' }}/>
 
-        {/* Color picker */}
+        {/* Paleta de colores completa */}
         <div style={{ position: 'relative' }}>
           <button onClick={() => setShowColors(v => !v)} title="Color de tinta"
             style={{ width: 30, height: 30, borderRadius: 8, background: color,
-              border: `2px solid ${T.border}`, cursor: 'pointer',
+              border: `2px solid ${showColorPicker ? T.accent : T.border}`, cursor: 'pointer',
               boxShadow: T.isDark ? `0 0 10px ${color}60` : undefined }}/>
           {showColorPicker && (
             <div style={{ position: 'absolute', top: 38, left: 0,
               background: T.isDark ? 'rgba(18,20,28,0.97)' : T.card,
-              border: `1px solid ${T.border}`, borderRadius: 12, padding: 10,
-              display: 'grid', gridTemplateColumns: 'repeat(3,1fr)', gap: 6,
-              boxShadow: T.shadow, zIndex: 30, backdropFilter: T.isDark ? 'blur(12px)' : undefined }}>
-              {COLORS_INK.map(c => (
-                <button key={c} onClick={() => { setColor(c); setShowColors(false); }}
-                  style={{ width: 28, height: 28, borderRadius: 6, background: c, cursor: 'pointer',
-                    border: `2px solid ${c === color ? T.accent : 'transparent'}`,
-                    boxShadow: T.isDark ? `0 0 8px ${c}60` : undefined }}/>
-              ))}
+              border: `1px solid ${T.border}`, borderRadius: 14, padding: 12,
+              boxShadow: T.shadow, zIndex: 30, backdropFilter: T.isDark ? 'blur(12px)' : undefined,
+              minWidth: 200 }}>
+              <div style={{ fontSize: 10, fontWeight: 600, color: T.textMuted, letterSpacing: '0.08em',
+                textTransform: 'uppercase', marginBottom: 8 }}>Tinta</div>
+              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(6,1fr)', gap: 5, marginBottom: 10 }}>
+                {COLORS_INK.map(c => (
+                  <button key={c} onClick={() => { setColor(c); setShowColors(false); setTool(t => t === 'marker' ? 'pencil' : t); }}
+                    style={{ width: 26, height: 26, borderRadius: 6, background: c, cursor: 'pointer',
+                      border: `2px solid ${c === color ? T.accent : 'transparent'}` }}/>
+                ))}
+              </div>
+              <div style={{ fontSize: 10, fontWeight: 600, color: T.textMuted, letterSpacing: '0.08em',
+                textTransform: 'uppercase', marginBottom: 8 }}>Paleta básica</div>
+              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(6,1fr)', gap: 5, marginBottom: 10 }}>
+                {PALETTE.map(c => (
+                  <button key={c} onClick={() => { setColor(c); setShowColors(false); setTool(t => t === 'marker' ? 'pencil' : t); }}
+                    style={{ width: 26, height: 26, borderRadius: 6, background: c, cursor: 'pointer',
+                      border: `2px solid ${c === color ? T.accent : T.border}` }}/>
+                ))}
+              </div>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                <span style={{ fontSize: 11, color: T.textMuted }}>Personalizado:</span>
+                <input type="color" value={color}
+                  onChange={e => { setColor(e.target.value); setTool(t => t === 'marker' ? 'pencil' : t); }}
+                  style={{ width: 32, height: 26, borderRadius: 6, border: `1px solid ${T.border}`,
+                    cursor: 'pointer', padding: 1, background: 'transparent' }}/>
+              </div>
             </div>
           )}
         </div>
@@ -1032,16 +1110,30 @@ const EditorScreen = ({ T, notebook, note, notes, onNavigate, onSaveStrokes, onS
         <div style={{ width: 1, height: 22, background: T.border, margin: '0 3px' }}/>
 
         {/* Undo / Redo */}
-        <button onClick={() => dispatch({ type: 'UNDO' })} title="Deshacer (Cmd+Z)"
+        <button onClick={() => dispatch({ type: 'UNDO' })} title="Deshacer"
           style={{ width: 34, height: 34, display: 'flex', alignItems: 'center', justifyContent: 'center',
             borderRadius: 8, border: 'none', cursor: 'pointer', background: 'transparent', color: T.textMuted }}>
           <Icon name="undo" size={17}/>
         </button>
-        <button onClick={() => dispatch({ type: 'REDO' })} title="Rehacer (Cmd+Shift+Z)"
+        <button onClick={() => dispatch({ type: 'REDO' })} title="Rehacer"
           style={{ width: 34, height: 34, display: 'flex', alignItems: 'center', justifyContent: 'center',
             borderRadius: 8, border: 'none', cursor: 'pointer', background: 'transparent', color: T.textMuted }}>
           <Icon name="redo" size={17}/>
         </button>
+        <div style={{ width: 1, height: 22, background: T.border, margin: '0 3px' }}/>
+
+        {/* Zoom */}
+        <button onClick={() => setZoom(z => Math.max(MIN_ZOOM, +(z - ZOOM_STEP).toFixed(2)))} title="Alejar"
+          style={{ width: 28, height: 28, display: 'flex', alignItems: 'center', justifyContent: 'center',
+            borderRadius: 7, border: `1px solid ${T.border}`, cursor: 'pointer',
+            background: 'transparent', color: T.textMuted, fontSize: 16, fontWeight: 600 }}>−</button>
+        <span style={{ fontSize: 11, fontWeight: 600, color: T.textMuted, minWidth: 36, textAlign: 'center' }}>
+          {Math.round(zoom * 100)}%
+        </span>
+        <button onClick={() => setZoom(z => Math.min(MAX_ZOOM, +(z + ZOOM_STEP).toFixed(2)))} title="Acercar"
+          style={{ width: 28, height: 28, display: 'flex', alignItems: 'center', justifyContent: 'center',
+            borderRadius: 7, border: `1px solid ${T.border}`, cursor: 'pointer',
+            background: 'transparent', color: T.textMuted, fontSize: 16, fontWeight: 600 }}>+</button>
 
         {/* Paper style */}
         <div style={{ marginLeft: 'auto', display: 'flex', gap: 3 }}>
@@ -1083,75 +1175,100 @@ const EditorScreen = ({ T, notebook, note, notes, onNavigate, onSaveStrokes, onS
         {/* Note sidebar */}
         {showSidebar && (
           <div style={{ width: 210, background: T.sidebar, borderRight: `1px solid ${T.border}`,
-            overflowY: 'auto', flexShrink: 0, backdropFilter: T.isDark ? 'blur(12px)' : undefined }}>
+            overflowY: 'auto', flexShrink: 0, backdropFilter: T.isDark ? 'blur(12px)' : undefined,
+            display: 'flex', flexDirection: 'column' }}>
             <div style={{ padding: '12px 12px 8px', fontSize: 11, fontWeight: 600, color: T.textMuted,
               letterSpacing: '0.08em', textTransform: 'uppercase' }}>Notas — {notebook.name}</div>
-            {notes.map(n => (
-              <button key={n.id} onClick={() => { onSaveStrokes(note.id, strokes); onNavigate('editor', notebook, n); }}
-                style={{ display: 'flex', flexDirection: 'column', width: '100%', padding: '9px 12px',
-                  background: n.id === note.id ? T.accentLight : 'none',
-                  borderLeft: `3px solid ${n.id === note.id ? T.accent : 'transparent'}`,
-                  border: 'none', cursor: 'pointer', textAlign: 'left' }}>
-                <span style={{ fontSize: 13, fontWeight: n.id === note.id ? 600 : 400, color: T.text,
-                  marginBottom: 2, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap',
-                  maxWidth: '100%' }}>{n.title}</span>
-                <span style={{ fontSize: 11, color: T.textMuted }}>
-                  {new Date(n.updatedAt).toLocaleDateString('es-ES', { day: 'numeric', month: 'short' })}
-                </span>
-              </button>
-            ))}
+            {/* Nueva nota desde sidebar */}
+            <button onClick={() => { onSaveStrokes(note.id, strokes); onNewNote(); }}
+              style={{ display: 'flex', alignItems: 'center', gap: 6, margin: '0 10px 8px',
+                padding: '7px 10px', background: T.accentLight, border: 'none', borderRadius: 8,
+                cursor: 'pointer', color: T.accent, fontSize: 12, fontWeight: 500 }}>
+              <Icon name="plus" size={14} color={T.accent}/>Nueva nota
+            </button>
+            <div style={{ flex: 1, overflowY: 'auto' }}>
+              {notes.map(n => (
+                <button key={n.id} onClick={() => { onSaveStrokes(note.id, strokes); onNavigate('editor', notebook, n); }}
+                  style={{ display: 'flex', flexDirection: 'column', width: '100%', padding: '9px 12px',
+                    background: n.id === note.id ? T.accentLight : 'none',
+                    borderLeft: `3px solid ${n.id === note.id ? T.accent : 'transparent'}`,
+                    border: 'none', cursor: 'pointer', textAlign: 'left' }}>
+                  <span style={{ fontSize: 13, fontWeight: n.id === note.id ? 600 : 400, color: T.text,
+                    marginBottom: 2, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap',
+                    maxWidth: '100%' }}>{n.title}</span>
+                  <span style={{ fontSize: 11, color: T.textMuted }}>
+                    {new Date(n.updatedAt).toLocaleDateString('es-ES', { day: 'numeric', month: 'short' })}
+                  </span>
+                </button>
+              ))}
+            </div>
           </div>
         )}
 
         {/* Writing area */}
-        <div style={{ flex: 1, overflowY: 'auto', position: 'relative', background: T.paper }}>
+        <div style={{ flex: 1, overflow: 'auto', position: 'relative', background: T.paper }}
+          onClick={() => showColorPicker && setShowColors(false)}>
           <div style={{ padding: '14px 48px 10px', borderBottom: `1px solid ${T.border}` }}>
-            <div style={{ fontSize: 20, fontFamily: "'Instrument Serif', serif",
-              fontStyle: T.isDark ? 'italic' : 'normal', color: T.text }}>{note.title}</div>
+            {renamingTitle
+              ? <InlineRename value={note.title}
+                  style={{ fontSize: 20, fontFamily: "'Instrument Serif', serif",
+                    fontStyle: T.isDark ? 'italic' : 'normal', color: T.text }}
+                  onCommit={v => { if (v.trim()) onRenameNote(note.id, v.trim()); setRenamingTitle(false); }}/>
+              : <div style={{ fontSize: 20, fontFamily: "'Instrument Serif', serif",
+                  fontStyle: T.isDark ? 'italic' : 'normal', color: T.text, cursor: 'text' }}
+                  onDoubleClick={() => setRenamingTitle(true)}
+                  title="Doble clic para renombrar">{note.title}</div>
+            }
             <div style={{ fontSize: 12, color: T.textMuted, marginTop: 3 }}>
               {new Date(note.updatedAt).toLocaleDateString('es-ES', { weekday: 'short', day: 'numeric', month: 'short' })} · {notebook.name}
             </div>
           </div>
 
-          {/* SVG drawing canvas */}
-          <svg ref={svgRef} viewBox="0 0 1200 1200" preserveAspectRatio="xMidYMid meet"
-            width="100%" height="auto" style={{ display: 'block', minHeight: 600,
-              cursor: tool === 'eraser' ? 'cell' : tool === 'select' ? 'default' : 'crosshair',
-              touchAction: 'none', userSelect: 'none' }}
-            onMouseDown={startDraw} onMouseMove={e => { onMove(e); erase(e); }}
-            onMouseUp={endDraw} onMouseLeave={endDraw}
-            onTouchStart={startDraw} onTouchMove={e => { onMove(e); erase(e); }} onTouchEnd={endDraw}>
+          {/* SVG drawing canvas with zoom */}
+          <div ref={canvasWrapRef} style={{
+            transformOrigin: 'top center',
+            transform: `scale(${zoom})`,
+            width: `${100 / zoom}%`,
+          }}>
+            <svg ref={svgRef} viewBox="0 0 1200 1200" preserveAspectRatio="xMidYMid meet"
+              width="100%" height="auto" style={{ display: 'block', minHeight: 600,
+                cursor: tool === 'eraser' ? 'cell' : tool === 'select' ? 'default' : 'crosshair',
+                touchAction: 'none', userSelect: 'none' }}
+              onMouseDown={startDraw} onMouseMove={e => { onMove(e); erase(e); }}
+              onMouseUp={endDraw} onMouseLeave={endDraw}
+              onTouchStart={startDraw} onTouchMove={e => { onMove(e); erase(e); }} onTouchEnd={endDraw}>
 
-            <rect width="1200" height="1200" fill={T.paper}/>
-            {paperStyle === 'ruled' && <PaperLines/>}
-            {paperStyle === 'grid'  && <PaperGrid/>}
-            {paperStyle === 'dots'  && <PaperDots/>}
+              <rect width="1200" height="1200" fill={T.paper}/>
+              {paperStyle === 'ruled' && <PaperLines/>}
+              {paperStyle === 'grid'  && <PaperGrid/>}
+              {paperStyle === 'dots'  && <PaperDots/>}
 
-            {/* Text blocks (OCR converted) */}
-            {(note.textBlocks || []).map((tb, i) => (
-              <foreignObject key={i} x={tb.x || 80} y={tb.y || 100} width="900" height="200">
-                <div xmlns="http://www.w3.org/1999/xhtml"
-                  style={{ fontFamily: tb.font || 'DM Sans', fontSize: tb.size || 16,
-                    color: T.text, lineHeight: 1.7, whiteSpace: 'pre-wrap' }}>
-                  {tb.text}
-                </div>
-              </foreignObject>
-            ))}
+              {/* Text blocks (OCR converted) */}
+              {(note.textBlocks || []).map((tb, i) => (
+                <foreignObject key={i} x={tb.x || 80} y={tb.y || 100} width="900" height="200">
+                  <div xmlns="http://www.w3.org/1999/xhtml"
+                    style={{ fontFamily: tb.font || 'DM Sans', fontSize: tb.size || 16,
+                      color: T.text, lineHeight: 1.7, whiteSpace: 'pre-wrap' }}>
+                    {tb.text}
+                  </div>
+                </foreignObject>
+              ))}
 
-            {/* Committed strokes */}
-            {strokes.map(s => (
-              <path key={s.id} d={toPath(s.points)} stroke={s.color}
-                strokeWidth={s.thickness} fill="none" strokeLinecap="round"
-                strokeLinejoin="round" opacity={s.opacity || 1}/>
-            ))}
+              {/* Committed strokes */}
+              {strokes.map(s => (
+                <path key={s.id} d={toPath(s.points)} stroke={s.color}
+                  strokeWidth={s.thickness} fill="none" strokeLinecap="round"
+                  strokeLinejoin="round" opacity={s.opacity || 1}/>
+              ))}
 
-            {/* Live stroke */}
-            {current.length > 1 && (
-              <path d={toPath(current)} stroke={currColor} strokeWidth={currThick}
-                fill="none" strokeLinecap="round" strokeLinejoin="round"
-                opacity={tool === 'marker' ? 0.42 : 1}/>
-            )}
-          </svg>
+              {/* Live stroke */}
+              {current.length > 1 && (
+                <path d={toPath(current)} stroke={currColor} strokeWidth={currThick}
+                  fill="none" strokeLinecap="round" strokeLinejoin="round"
+                  opacity={tool === 'marker' ? 0.42 : 1}/>
+              )}
+            </svg>
+          </div>
         </div>
       </div>
 
@@ -1170,16 +1287,28 @@ const EditorScreen = ({ T, notebook, note, notes, onNavigate, onSaveStrokes, onS
    ROOT APP
 ══════════════════════════════════════════════════════════ */
 const App = () => {
-  const [theme,    setTheme]    = useState('paper');
-  const [screen,   setScreen]   = useState('home');
-  const [animCls,  setAnimCls]  = useState('');
-  const [notebooks, setNotebooks] = useState([]);
-  const [notes,    setNotes]    = useState([]);
-  const [activeNb, setActiveNb] = useState(null);
+  const [theme,      setTheme]      = useState('paper');
+  const [screen,     setScreen]     = useState('home');
+  const [animCls,    setAnimCls]    = useState('');
+  const [notebooks,  setNotebooks]  = useState([]);
+  const [notes,      setNotes]      = useState([]);
+  const [activeNb,   setActiveNb]   = useState(null);
   const [activeNote, setActiveNote] = useState(null);
-  const [loading,  setLoading]  = useState(true);
+  const [loading,    setLoading]    = useState(true);
+  const [isPortrait, setIsPortrait] = useState(window.innerHeight > window.innerWidth);
 
   const T = THEMES[theme];
+
+  /* Orientation / resize handling */
+  useEffect(() => {
+    const onResize = () => setIsPortrait(window.innerHeight > window.innerWidth);
+    window.addEventListener('resize', onResize);
+    window.addEventListener('orientationchange', onResize);
+    return () => {
+      window.removeEventListener('resize', onResize);
+      window.removeEventListener('orientationchange', onResize);
+    };
+  }, []);
 
   /* Load data */
   useEffect(() => {
@@ -1196,16 +1325,6 @@ const App = () => {
       setNotes(ns.sort((a, b) => a.order - b.order));
       setLoading(false);
     });
-  }, []);
-
-  /* Keyboard shortcuts */
-  useEffect(() => {
-    const handler = (e) => {
-      if ((e.metaKey || e.ctrlKey) && e.key === 'z' && !e.shiftKey) e.preventDefault();
-      if ((e.metaKey || e.ctrlKey) && e.key === 'z' && e.shiftKey)  e.preventDefault();
-    };
-    window.addEventListener('keydown', handler);
-    return () => window.removeEventListener('keydown', handler);
   }, []);
 
   const navigate = useCallback((target, nb, note) => {
@@ -1340,7 +1459,10 @@ const App = () => {
             notes={currentNotes}
             onNavigate={navigate}
             onSaveStrokes={saveStrokes}
-            onSaveOcr={saveOcr}/>
+            onSaveOcr={saveOcr}
+            onRenameNote={renameNote}
+            onNewNote={() => newNote(activeNb.id)}
+            isPortrait={isPortrait}/>
         )}
       </div>
     </div>
